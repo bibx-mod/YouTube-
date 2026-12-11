@@ -62,7 +62,7 @@ export function VastAdOverlay({
         setAd(null);
         setAdError('Server is busy. Please try again later.');
       }
-    }, 10000);
+    }, 15000);
 
     fetchVastAd(placement, controller.signal).then((resolved) => {
       if (!active || completedRef.current) return;
@@ -92,16 +92,21 @@ export function VastAdOverlay({
   useEffect(() => {
     if (!ad || !videoRef.current) return;
     const el = videoRef.current;
+    let cancelled = false;
 
     const startPlay = async () => {
       try {
         await el.play();
-      } catch {
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         el.muted = true;
         setMuted(true);
         try {
           await el.play();
-        } catch {
+        } catch (mutedErr) {
+          if (cancelled) return;
+          if (mutedErr instanceof DOMException && mutedErr.name === 'AbortError') return;
           setAd(null);
           setAdError('Server is busy. Please try again later.');
         }
@@ -109,6 +114,9 @@ export function VastAdOverlay({
     };
 
     startPlay();
+    return () => {
+      cancelled = true;
+    };
   }, [ad]);
 
   const fireOnce = (eventKey: string) => {
@@ -188,6 +196,7 @@ export function VastAdOverlay({
           <video
             ref={videoRef}
             src={ad.mediaUrl}
+            autoPlay
             playsInline
             muted={muted}
             onTimeUpdate={handleTimeUpdate}
