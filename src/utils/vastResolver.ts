@@ -92,10 +92,12 @@ function extractBestMediaFile(
     const width = Number(widthMatch?.[1] || '0');
 
     if (
-      type.includes('mp4') ||
-      type.includes('webm') ||
-      url.includes('.mp4') ||
-      url.includes('.webm')
+      (type.includes('mp4') ||
+        type.includes('webm') ||
+        url.includes('.mp4') ||
+        url.includes('.webm')) &&
+      !type.includes('javascript') &&
+      !type.includes('flash')
     ) {
       candidates.push({ url, type, width });
     }
@@ -106,6 +108,9 @@ function extractBestMediaFile(
     const aMp4 = a.type.includes('mp4') ? 1 : 0;
     const bMp4 = b.type.includes('mp4') ? 1 : 0;
     if (aMp4 !== bMp4) return bMp4 - aMp4;
+    const aIdeal = a.width >= 480 && a.width <= 1280 ? 1 : 0;
+    const bIdeal = b.width >= 480 && b.width <= 1280 ? 1 : 0;
+    if (aIdeal !== bIdeal) return bIdeal - aIdeal;
     return b.width - a.width;
   });
 

@@ -42,7 +42,8 @@ async function fetchVastViaApi(
 
 export async function fetchVastAd(
   placement: 'preroll' | 'midroll' | 'postroll',
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  preferApi = false
 ): Promise<ResolvedVastAd | null> {
   const spotId =
     placement === 'preroll'
@@ -51,8 +52,14 @@ export async function fetchVastAd(
         ? '6156750'
         : '6156749';
 
-  // 1) Resolve directly from the visitor's browser first (works on every static host,
-  // Vercel, Netlify, Cloudflare, GitHub Pages, and preserves real visitor IP/UA for fill rate).
+  if (preferApi) {
+    const apiAd = await fetchVastViaApi(spotId, signal);
+    if (apiAd?.mediaUrl) return apiAd;
+    if (signal?.aborted) return null;
+  }
+
+  // Resolve directly from visitor's browser (works on every static host,
+  // Vercel, Netlify, Cloudflare, GitHub Pages, and preserves visitor IP/UA).
   const directAd = await resolveVastForSpot(spotId, {
     signal,
     browserMode: true,
@@ -62,10 +69,9 @@ export async function fetchVastAd(
     return directAd;
   }
 
-  if (signal?.aborted) return null;
+  if (signal?.aborted || preferApi) return null;
 
-  // 2) Fallback to server proxy (/api/vast on Express, Vercel, or Netlify Functions)
-  // in case an intermediate wrapper domain restricts browser CORS.
+  // Fallback to /api/vast (Express, Vercel, or Netlify Functions)
   return fetchVastViaApi(spotId, signal);
 }
 

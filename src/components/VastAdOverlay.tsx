@@ -8,6 +8,7 @@ import {
   AlertCircle,
   ExternalLink,
   Loader2,
+  Play,
   RotateCw,
   SkipForward,
   Volume2,
@@ -21,6 +22,10 @@ interface VastAdOverlayProps {
   onComplete: () => void;
 }
 
+// 1x1 black pixel poster prevents Android Chrome from drawing its native default white play placeholder over <video>
+const BLACK_POSTER =
+  'data:image/gif;base64,R0lGODlhAQABAIAAAAUEBAAAACwAAAAAAQABAAACAkQBADs=';
+
 export function VastAdOverlay({
   placement,
   compact = false,
@@ -31,11 +36,14 @@ export function VastAdOverlay({
   const [adError, setAdError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [muted, setMuted] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [buffering, setBuffering] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [duration, setDuration] = useState(15);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const completedRef = useRef(false);
+  const autoRetryCountRef = useRef(0);
   const firedEventsRef = useRef<Set<string>>(new Set());
 
   const finishAd = useCallback(() => {
@@ -44,12 +52,28 @@ export function VastAdOverlay({
     onComplete();
   }, [onComplete]);
 
+  const triggerFallbackOrError = useCallback(() => {
+    if (completedRef.current) return;
+    if (autoRetryCountRef.current < 2) {
+      autoRetryCountRef.current += 1;
+      setAd(null);
+      setLoading(true);
+      setAttempt((n) => n + 1);
+    } else {
+      setLoading(false);
+      setAd(null);
+      setAdError('Server is busy. Please try again later.');
+    }
+  }, []);
+
   useEffect(() => {
     completedRef.current = false;
     firedEventsRef.current = new Set();
     setAd(null);
     setAdError(null);
     setLoading(true);
+    setPaused(false);
+    setBuffering(false);
     setElapsed(0);
 
     const controller = new AbortController();
@@ -64,7 +88,10 @@ export function VastAdOverlay({
       }
     }, 15000);
 
-    fetchVastAd(placement, controller.signal).then((resolved) => {
+    // On odd retries, prefer /api/vast server creative in case browser-direct returned an unplayable stream
+    const preferApi = attempt % 2 === 1;
+
+    fetchVastAd(placement, controller.signal, preferApi).then((resolved) => {
       if (!active || completedRef.current) return;
       if (!resolved || !resolved.mediaUrl) {
         window.clearTimeout(loadTimeout);
@@ -87,37 +114,38 @@ export function VastAdOverlay({
     };
   }, [placement, attempt]);
 
-  // Attempt playback when ad video mounts; fallback to muted autoplay if browser blocks audio.
-  // Never unlock main video if playback itself fails.
-  useEffect(() => {
-    if (!ad || !videoRef.current) return;
+  const attemptVideoPlayback = useCallback(async () => {
     const el = videoRef.current;
-    let cancelled = false;
-
-    const startPlay = async () => {
+    if (!el || completedRef.current) return;
+    try {
+      await el.play();
+      setPaused(false);
+      setBuffering(false);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      el.muted = true;
+      setMuted(true);
       try {
         await el.play();
-      } catch (err) {
-        if (cancelled) return;
-        if (err instanceof DOMException && err.name === 'AbortError') return;
-        el.muted = true;
-        setMuted(true);
-        try {
-          await el.play();
-        } catch (mutedErr) {
-          if (cancelled) return;
-          if (mutedErr instanceof DOMException && mutedErr.name === 'AbortError') return;
-          setAd(null);
-          setAdError('Server is busy. Please try again later.');
+        setPaused(false);
+        setBuffering(false);
+      } catch (mutedErr) {
+        if (mutedErr instanceof DOMException && mutedErr.name === 'AbortError') {
+          return;
         }
+        setPaused(true);
       }
-    };
+    }
+  }, []);
 
-    startPlay();
-    return () => {
-      cancelled = true;
-    };
-  }, [ad]);
+  // Attempt playback when ad video mounts; fallback to muted autoplay if browser blocks audio.
+  useEffect(() => {
+    if (!ad || !videoRef.current) return;
+    setBuffering(true);
+    attemptVideoPlayback();
+  }, [ad, attemptVideoPlayback]);
 
   const fireOnce = (eventKey: string) => {
     if (!ad || firedEventsRef.current.has(eventKey)) return;
@@ -130,6 +158,13 @@ export function VastAdOverlay({
     if (!el || !ad) return;
     const cur = el.currentTime || 0;
     const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration;
+
+    // Detect broken/audio-only/undecodable streams (advancing timer with 0x0 video dimensions)
+    if (cur >= 1.5 && (el.videoWidth === 0 || el.videoHeight === 0)) {
+      triggerFallbackOrError();
+      return;
+    }
+
     setElapsed(cur);
     if (total !== duration) setDuration(total);
 
@@ -183,6 +218,7 @@ export function VastAdOverlay({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
+              autoRetryCountRef.current = 0;
               setAttempt((n) => n + 1);
             }}
             className="h-9 px-5 rounded-full bg-white text-[#0f0f0f] text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer hover:bg-white/90"
@@ -196,17 +232,71 @@ export function VastAdOverlay({
           <video
             ref={videoRef}
             src={ad.mediaUrl}
+            poster={BLACK_POSTER}
+            preload="auto"
             autoPlay
             playsInline
             muted={muted}
+            onClick={(e) => {
+              e.stopPropagation();
+              const el = videoRef.current;
+              if (el && el.paused) {
+                attemptVideoPlayback();
+              }
+            }}
+            onLoadedData={() => {
+              const el = videoRef.current;
+              setBuffering(false);
+              if (el && el.paused) {
+                attemptVideoPlayback();
+              }
+            }}
+            onCanPlay={() => {
+              const el = videoRef.current;
+              setBuffering(false);
+              if (el && el.paused) {
+                attemptVideoPlayback();
+              }
+            }}
+            onPlaying={() => {
+              setPaused(false);
+              setBuffering(false);
+            }}
+            onPause={() => {
+              setPaused(true);
+            }}
+            onWaiting={() => {
+              setBuffering(true);
+            }}
             onTimeUpdate={handleTimeUpdate}
             onEnded={handleEnded}
             onError={() => {
-              setAd(null);
-              setAdError('Server is busy. Please try again later.');
+              triggerFallbackOrError();
             }}
             className={`w-full h-full ${compact ? 'object-cover' : 'object-contain'} bg-black`}
           />
+
+          {/* Interactive Play button if mobile browser paused playback */}
+          {paused && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                attemptVideoPlayback();
+              }}
+              aria-label="Play ad"
+              className="absolute z-20 w-14 h-14 rounded-full bg-black/70 hover:bg-black/85 border border-white/25 text-white flex items-center justify-center cursor-pointer shadow-lg"
+            >
+              <Play className="w-7 h-7 fill-white ml-0.5" />
+            </button>
+          )}
+
+          {/* Buffering indicator while frames decode */}
+          {!paused && buffering && (
+            <div className="pointer-events-none absolute z-10 flex items-center justify-center">
+              <Loader2 className="w-7 h-7 text-white/80 animate-spin" />
+            </div>
+          )}
 
           {/* Top-right Mute toggle */}
           <button
