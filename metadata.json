@@ -1,0 +1,6 @@
+{
+  "name": "Nptub",
+  "description": "Nptub - Nepali YouTube & TikTok hybrid video sharing platform with instant public publishing, auto-channels, and zero login required.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
