@@ -30,7 +30,6 @@ export function useResolvedMediaUrl(video: VideoItem | null): {
       return;
     }
 
-    let createdObjectUrl: string | null = null;
     let cancelled = false;
 
     async function resolve() {
@@ -45,16 +44,11 @@ export function useResolvedMediaUrl(video: VideoItem | null): {
         try {
           const resolved = await loadVideoUrlFromFirebase(video);
           if (!cancelled) {
-            if (resolved.startsWith('blob:')) {
-              createdObjectUrl = resolved;
-            }
             setUrl(resolved);
             setLoading(false);
             return;
-          } else if (resolved.startsWith('blob:')) {
-            URL.revokeObjectURL(resolved);
-            return;
           }
+          return;
         } catch (err) {
           lastErr = err;
           if (attempt === 0) {
@@ -77,9 +71,6 @@ export function useResolvedMediaUrl(video: VideoItem | null): {
 
     return () => {
       cancelled = true;
-      if (createdObjectUrl) {
-        URL.revokeObjectURL(createdObjectUrl);
-      }
     };
   }, [video?.id, video?.videoUrl, video?.chunkCount, reloadNonce]);
 

@@ -23,6 +23,7 @@ import {
   type ExtractedVideoInfo,
 } from '../utils/media';
 import {
+  createNotificationRecord,
   publishVideoToFirebase,
   uploadVideoStrictlyToFirebase,
 } from '../services/firebase';
@@ -201,6 +202,18 @@ export function UploadModal({
       };
 
       await publishVideoToFirebase(newVideo);
+      createNotificationRecord({
+        id: `notif_upload_${newVideo.id}`,
+        type: 'upload',
+        recipientChannelId: 'all',
+        actorChannelId: channel.id,
+        actorName: channel.name,
+        actorAvatar: channel.avatar,
+        videoId: newVideo.id,
+        videoTitle: newVideo.title,
+        videoThumbnail: newVideo.thumbnailUrl,
+        createdAtMs: Date.now(),
+      });
       setUploadProgress(100);
       setUploadStatus('Published!');
       onProgressChange?.(null);

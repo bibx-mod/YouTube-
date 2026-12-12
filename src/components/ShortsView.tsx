@@ -329,7 +329,9 @@ function ShortItemCard({
                   setAdPhase('postroll');
                 }
               }}
-              className={`w-full h-full object-cover cursor-pointer ${
+              className={`w-full h-full ${
+                nativeDims.w > nativeDims.h ? 'object-contain' : 'object-cover'
+              } cursor-pointer ${
                 isDownscaling && canvasReady ? 'opacity-0' : 'opacity-100'
               }`}
             />
@@ -337,7 +339,9 @@ function ShortItemCard({
               <canvas
                 ref={canvasRef}
                 onClick={togglePlay}
-                className={`absolute inset-0 w-full h-full object-cover cursor-pointer ${
+                className={`absolute inset-0 w-full h-full ${
+                  nativeDims.w > nativeDims.h ? 'object-contain' : 'object-cover'
+                } cursor-pointer ${
                   canvasReady ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
                 }`}
               />

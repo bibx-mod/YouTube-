@@ -3,19 +3,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Upload, Sparkles, CheckCircle2, RefreshCw, Clock, Play, X } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import type {
   AppRoute,
   ChannelProfile,
   CommentItem,
+  NotificationItem,
   VideoItem,
   WatchProgressItem,
 } from './types';
 import {
   LOCAL_KEYS,
   addCommentRecord,
+  createNotificationRecord,
   deleteVideoRecord,
   getOrCreateAutoChannel,
   readSetFromStorage,
@@ -25,6 +27,7 @@ import {
   saveChannelProfile,
   saveWatchProgress,
   subscribeToComments,
+  subscribeToNotifications,
   subscribeToVideos,
   toggleVideoDislike,
   toggleVideoLike,
@@ -35,12 +38,14 @@ import { formatDuration } from './utils/media';
 import { Header } from './components/Header';
 import { DesktopSidebar, MobileBottomNav } from './components/Sidebar';
 import { VideoCard } from './components/VideoCard';
-import { WatchView } from './components/WatchView';
+import { WatchView, type WatchSessionSnapshot } from './components/WatchView';
 import { ShortsView } from './components/ShortsView';
 import { UploadModal, type UploadProgressState } from './components/UploadModal';
 import { EditVideoModal } from './components/EditVideoModal';
 import { ChannelView } from './components/ChannelView';
 import { ShortsIcon } from './components/Icons';
+import { BannerAdSlot } from './components/BannerAdSlot';
+import { Miniplayer, type MiniplayerSession } from './components/Miniplayer';
 
 const CATEGORY_CHIPS = [
   'All',
@@ -87,6 +92,21 @@ export default function App() {
     () => readWatchProgressMap()
   );
 
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [readNotificationIds, setReadNotificationIds] = useState<string[]>(() =>
+    readSetFromStorage(LOCAL_KEYS.READ_NOTIFICATIONS)
+  );
+  const [lastBrowseRoute, setLastBrowseRoute] = useState<'home' | 'subscriptions' | 'you'>('home');
+  const [miniplayerSession, setMiniplayerSession] = useState<MiniplayerSession | null>(null);
+  const [watchResumeOverride, setWatchResumeOverride] = useState<{
+    videoId: string;
+    currentTime: number;
+    playing: boolean;
+    prerollCompleted: boolean;
+    midrollDone: boolean;
+  } | null>(null);
+  const watchSnapshotRef = useRef<WatchSessionSnapshot | null>(null);
+
   const [activeVideoId, setActiveVideoId] = useState<string | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [editingVideo, setEditingVideo] = useState<VideoItem | null>(null);
@@ -114,11 +134,13 @@ export default function App() {
       }
     );
     const unsubComments = subscribeToComments(setComments);
+    const unsubNotifs = subscribeToNotifications(channel.id, setNotifications);
     return () => {
       unsubVideos();
       unsubComments();
+      unsubNotifs();
     };
-  }, [retryKey]);
+  }, [retryKey, channel.id]);
 
   const showSnackbar = (message: string) => {
     setSnackbar(message);
@@ -132,6 +154,37 @@ export default function App() {
     [videos, activeVideoId]
   );
 
+  const routeRef = useRef<AppRoute>(route);
+  routeRef.current = route;
+  const activeVideoRef = useRef<VideoItem | null>(activeVideo);
+  activeVideoRef.current = activeVideo;
+  const lastBrowseRef = useRef<'home' | 'subscriptions' | 'you'>(lastBrowseRoute);
+  lastBrowseRef.current = lastBrowseRoute;
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (routeRef.current !== 'watch') return;
+      const snap = watchSnapshotRef.current;
+      const vid = activeVideoRef.current;
+      if (snap && snap.prerollCompleted && vid) {
+        setMiniplayerSession({
+          video: vid,
+          playableUrl: snap.playableUrl,
+          currentTime: snap.currentTime,
+          playing: snap.playing,
+          prerollCompleted: snap.prerollCompleted,
+          midrollDone: snap.midrollDone,
+        });
+      }
+      setActiveVideoId(null);
+      setWatchResumeOverride(null);
+      setRoute(lastBrowseRef.current);
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   const handleRecordUniqueView = async (videoId: string) => {
     const didIncrement = await recordUniqueVideoView(videoId);
     if (didIncrement) {
@@ -142,7 +195,16 @@ export default function App() {
   };
 
   const openVideo = (video: VideoItem) => {
+    setMiniplayerSession(null);
+    setWatchResumeOverride(null);
     setActiveVideoId(video.id);
+    if (route !== 'watch') {
+      try {
+        window.history.pushState({ sextubWatch: video.id }, '');
+      } catch {
+        // ignore history restrictions
+      }
+    }
     setRoute('watch');
     handleRecordUniqueView(video.id);
   };
@@ -179,6 +241,23 @@ export default function App() {
       await toggleVideoLike(videoId, alreadyLiked ? -1 : 1);
       if (!alreadyLiked && alreadyDisliked) {
         await toggleVideoDislike(videoId, -1);
+      }
+      if (!alreadyLiked) {
+        const targetVideo = videos.find((v) => v.id === videoId);
+        if (targetVideo && targetVideo.channelId !== channel.id) {
+          createNotificationRecord({
+            id: `notif_like_${videoId}_${channel.id}`,
+            type: 'like',
+            recipientChannelId: targetVideo.channelId,
+            actorChannelId: channel.id,
+            actorName: channel.name,
+            actorAvatar: channel.avatar,
+            videoId: targetVideo.id,
+            videoTitle: targetVideo.title,
+            videoThumbnail: targetVideo.thumbnailUrl,
+            createdAtMs: Date.now(),
+          });
+        }
       }
     } catch {
       showSnackbar('Could not update like right now');
@@ -290,6 +369,9 @@ export default function App() {
         setActiveVideoId(null);
         setRoute('home');
       }
+      if (miniplayerSession?.video.id === video.id) {
+        setMiniplayerSession(null);
+      }
       showSnackbar('Video deleted');
     } catch {
       showSnackbar('Unable to delete video right now. Please try again.');
@@ -311,6 +393,22 @@ export default function App() {
     setComments((prev) => [newComment, ...prev]);
     try {
       await addCommentRecord(newComment);
+      const targetVideo = videos.find((v) => v.id === videoId);
+      if (targetVideo && targetVideo.channelId !== channel.id) {
+        createNotificationRecord({
+          id: `notif_cmt_${newComment.id}`,
+          type: 'comment',
+          recipientChannelId: targetVideo.channelId,
+          actorChannelId: channel.id,
+          actorName: channel.name,
+          actorAvatar: channel.avatar,
+          videoId: targetVideo.id,
+          videoTitle: targetVideo.title,
+          videoThumbnail: targetVideo.thumbnailUrl,
+          commentText: text,
+          createdAtMs: Date.now(),
+        });
+      }
     } catch {
       setComments((prev) => prev.filter((c) => c.id !== newComment.id));
       showSnackbar('Unable to post comment right now. Please try again.');
@@ -380,9 +478,86 @@ export default function App() {
       }));
   }, [videos, watchProgressMap]);
 
+  const handleNotificationClick = (notification: NotificationItem) => {
+    if (!readNotificationIds.includes(notification.id)) {
+      const nextRead = [notification.id, ...readNotificationIds].slice(0, 120);
+      setReadNotificationIds(nextRead);
+      writeSetToStorage(LOCAL_KEYS.READ_NOTIFICATIONS, nextRead);
+    }
+    const targetVideo = videos.find((v) => v.id === notification.videoId);
+    if (targetVideo) {
+      openVideo(targetVideo);
+    } else {
+      showSnackbar('This video is no longer available');
+    }
+  };
+
+  const handleMarkAllNotificationsRead = () => {
+    const merged = Array.from(
+      new Set([...notifications.map((n) => n.id), ...readNotificationIds])
+    ).slice(0, 150);
+    setReadNotificationIds(merged);
+    writeSetToStorage(LOCAL_KEYS.READ_NOTIFICATIONS, merged);
+  };
+
+  const handleMinimizeWatch = (snapshot: WatchSessionSnapshot) => {
+    const vid = videos.find((v) => v.id === snapshot.videoId);
+    if (vid && snapshot.prerollCompleted) {
+      setMiniplayerSession({
+        video: vid,
+        playableUrl: snapshot.playableUrl,
+        currentTime: snapshot.currentTime,
+        playing: snapshot.playing,
+        prerollCompleted: snapshot.prerollCompleted,
+        midrollDone: snapshot.midrollDone,
+      });
+    }
+    setActiveVideoId(null);
+    setWatchResumeOverride(null);
+    setRoute(lastBrowseRoute);
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  };
+
+  const handleExpandMiniplayer = (liveTime: number, isPlaying: boolean) => {
+    if (!miniplayerSession) return;
+    setWatchResumeOverride({
+      videoId: miniplayerSession.video.id,
+      currentTime: liveTime,
+      playing: isPlaying,
+      prerollCompleted: miniplayerSession.prerollCompleted,
+      midrollDone: miniplayerSession.midrollDone,
+    });
+    setActiveVideoId(miniplayerSession.video.id);
+    setMiniplayerSession(null);
+    try {
+      window.history.pushState({ sextubWatch: miniplayerSession.video.id }, '');
+    } catch {
+      // ignore history restrictions
+    }
+    setRoute('watch');
+  };
+
   const navigateTo = (nextRoute: AppRoute) => {
-    if (nextRoute !== 'watch') {
+    if (nextRoute === 'home' || nextRoute === 'subscriptions' || nextRoute === 'you') {
+      setLastBrowseRoute(nextRoute);
+    }
+    if (route === 'watch' && nextRoute !== 'watch') {
+      const snap = watchSnapshotRef.current;
+      if (nextRoute !== 'shorts' && snap && snap.prerollCompleted && activeVideo) {
+        setMiniplayerSession({
+          video: activeVideo,
+          playableUrl: snap.playableUrl,
+          currentTime: snap.currentTime,
+          playing: snap.playing,
+          prerollCompleted: snap.prerollCompleted,
+          midrollDone: snap.midrollDone,
+        });
+      }
       setActiveVideoId(null);
+      setWatchResumeOverride(null);
+    }
+    if (nextRoute === 'shorts') {
+      setMiniplayerSession(null);
     }
     setRoute(nextRoute);
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
@@ -394,7 +569,7 @@ export default function App() {
         searchQuery={searchQuery}
         onSearchChange={(q) => {
           setSearchQuery(q);
-          if (route === 'watch') setRoute('home');
+          if (route === 'watch') navigateTo('home');
         }}
         onLogoClick={() => {
           setSelectedCategory('All');
@@ -407,6 +582,11 @@ export default function App() {
         channel={channel}
         isDark={isDark}
         onToggleTheme={() => setIsDark((d) => !d)}
+        notifications={notifications}
+        readNotificationIds={readNotificationIds}
+        subscribedChannelIds={subscribedChannelIds}
+        onNotificationClick={handleNotificationClick}
+        onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
       />
 
       {/* Top Animated Uploading & Publish Celebration Bars */}
@@ -502,7 +682,31 @@ export default function App() {
               isLiked={likedIds.includes(activeVideo.id)}
               isDisliked={dislikedIds.includes(activeVideo.id)}
               isSubscribed={subscribedChannelIds.includes(activeVideo.channelId)}
-              onBack={() => navigateTo('home')}
+              initialPrerollDone={
+                watchResumeOverride?.videoId === activeVideo.id
+                  ? watchResumeOverride.prerollCompleted
+                  : false
+              }
+              initialMidrollDone={
+                watchResumeOverride?.videoId === activeVideo.id
+                  ? watchResumeOverride.midrollDone
+                  : false
+              }
+              initialResumeTime={
+                watchResumeOverride?.videoId === activeVideo.id
+                  ? watchResumeOverride.currentTime
+                  : undefined
+              }
+              initialAutoPlay={
+                watchResumeOverride?.videoId === activeVideo.id
+                  ? watchResumeOverride.playing
+                  : true
+              }
+              onBack={() => navigateTo(lastBrowseRoute)}
+              onMinimize={handleMinimizeWatch}
+              onSessionStateChange={(snap) => {
+                watchSnapshotRef.current = snap;
+              }}
               onSelectVideo={openVideo}
               onLike={handleLike}
               onDislike={handleDislike}
@@ -539,7 +743,10 @@ export default function App() {
 
           {/* SUBSCRIPTIONS PAGE */}
           {route === 'subscriptions' && (
-            <div className="max-w-[1440px] mx-auto pb-20 sm:px-6 pt-3">
+            <div className={`max-w-[1440px] mx-auto sm:px-6 pt-3 ${miniplayerSession ? 'pb-32 md:pb-24' : 'pb-20'}`}>
+              <div className="px-3 sm:px-0 mb-5">
+                <BannerAdSlot />
+              </div>
               {subscriptionVideos.length > 0 ? (
                 <>
                   <h2 className="px-3 sm:px-0 text-lg font-bold mb-4">Latest</h2>
@@ -559,7 +766,7 @@ export default function App() {
                   </div>
                 </>
               ) : (
-                <div className="flex flex-col items-center justify-center py-28 px-4 text-center">
+                <div className="flex flex-col items-center justify-center py-20 px-4 text-center">
                   <h2 className="text-xl font-bold text-[#0f0f0f] dark:text-[#f1f1f1]">
                     Don&apos;t miss new videos
                   </h2>
@@ -592,7 +799,7 @@ export default function App() {
 
           {/* HOME FEED */}
           {route === 'home' && (
-            <div className="pb-20 md:pb-10">
+            <div className={miniplayerSession ? 'pb-32 md:pb-24' : 'pb-20 md:pb-10'}>
               {/* Category Chips Row */}
               <div className="sticky top-14 z-30 bg-white/95 dark:bg-[#0f0f0f]/95 backdrop-blur-md px-3 sm:px-6 py-2.5 flex items-center gap-2.5 overflow-x-auto no-scrollbar">
                 {CATEGORY_CHIPS.map((cat) => {
@@ -728,7 +935,11 @@ export default function App() {
                                       loading="lazy"
                                       decoding="async"
                                       referrerPolicy="no-referrer"
-                                      className="w-full h-full object-cover"
+                                      className={`w-full h-full ${
+                                        !video.isShort && video.width && video.height && video.height > video.width
+                                          ? 'object-contain bg-black'
+                                          : 'object-cover'
+                                      }`}
                                     />
                                   ) : (
                                     <div className="w-full h-full flex items-center justify-center text-[#606060] dark:text-[#aaaaaa]">
@@ -765,6 +976,11 @@ export default function App() {
                         </div>
                       </section>
                     )}
+
+                    {/* Always-visible Non-intrusive Banner Ad near top of Home Feed */}
+                    <div className="mb-5 px-3 sm:px-0">
+                      <BannerAdSlot />
+                    </div>
 
                     {/* Primary Video Grid */}
                     {regularHomeVideos.length > 0 && (
@@ -839,6 +1055,16 @@ export default function App() {
         </main>
       </div>
 
+      {/* YouTube-style Floating Miniplayer Popup */}
+      {miniplayerSession && route !== 'watch' && route !== 'shorts' && (
+        <Miniplayer
+          session={miniplayerSession}
+          onExpand={handleExpandMiniplayer}
+          onClose={() => setMiniplayerSession(null)}
+          onSaveProgress={handleSaveProgress}
+        />
+      )}
+
       {/* Mobile Fixed Bottom Nav (hidden while watching a video so player + comments stay ergonomic) */}
       {route !== 'watch' && (
         <MobileBottomNav
@@ -887,7 +1113,11 @@ export default function App() {
             initial={{ opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 12 }}
-            className="fixed bottom-16 md:bottom-6 left-4 z-50 bg-[#212121] dark:bg-[#f1f1f1] text-white dark:text-[#0f0f0f] text-sm font-medium px-4 py-2.5 rounded-lg shadow-lg"
+            className={`fixed md:bottom-6 left-4 z-50 bg-[#212121] dark:bg-[#f1f1f1] text-white dark:text-[#0f0f0f] text-sm font-medium px-4 py-2.5 rounded-lg shadow-lg ${
+              miniplayerSession && route !== 'watch' && route !== 'shorts'
+                ? 'bottom-30'
+                : 'bottom-16'
+            }`}
           >
             {snackbar}
           </motion.div>

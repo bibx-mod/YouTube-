@@ -22,7 +22,13 @@ import {
   increment,
   runTransaction,
 } from 'firebase/firestore';
-import type { ChannelProfile, CommentItem, VideoItem, WatchProgressItem } from '../types';
+import type {
+  ChannelProfile,
+  CommentItem,
+  NotificationItem,
+  VideoItem,
+  WatchProgressItem,
+} from '../types';
 import {
   MAX_VIDEO_SIZE_BYTES,
   arrayBufferToBase64,
@@ -48,6 +54,7 @@ export const COLLECTIONS = {
   COMMENTS: 'nptub_comments',
   CHANNELS: 'nptub_channels',
   VIDEO_VIEWS: 'nptub_video_views',
+  NOTIFICATIONS: 'nptub_notifications',
 } as const;
 
 const LOCAL_KEYS = {
@@ -59,6 +66,7 @@ const LOCAL_KEYS = {
   SUBSCRIPTIONS: 'nptub_subscriptions_v2',
   OWNED_VIDEOS: 'nptub_owned_videos_v1',
   WATCH_PROGRESS: 'nptub_watch_progress_v1',
+  READ_NOTIFICATIONS: 'nptub_read_notifications_v1',
 } as const;
 
 const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
@@ -73,18 +81,44 @@ try {
   db = getFirestore(app);
 }
 
-// In-memory LRU session cache (max 6 videos) so replaying recent videos is instant without RAM bloat
+// In-memory LRU session cache (max 6 videos) so replaying/minimizing videos is instant without RAM bloat
 const sessionBlobCache = new Map<string, Blob>();
+const sessionObjectUrlCache = new Map<string, string>();
 const MAX_SESSION_BLOBS = 6;
 
 function setSessionBlob(videoId: string, blob: Blob) {
   if (sessionBlobCache.has(videoId)) {
     sessionBlobCache.delete(videoId);
+    const oldUrl = sessionObjectUrlCache.get(videoId);
+    if (oldUrl) {
+      sessionObjectUrlCache.delete(videoId);
+      URL.revokeObjectURL(oldUrl);
+    }
   } else if (sessionBlobCache.size >= MAX_SESSION_BLOBS) {
     const oldestKey = sessionBlobCache.keys().next().value;
-    if (oldestKey) sessionBlobCache.delete(oldestKey);
+    if (oldestKey) {
+      sessionBlobCache.delete(oldestKey);
+      const oldUrl = sessionObjectUrlCache.get(oldestKey);
+      if (oldUrl) {
+        sessionObjectUrlCache.delete(oldestKey);
+        URL.revokeObjectURL(oldUrl);
+      }
+    }
   }
   sessionBlobCache.set(videoId, blob);
+}
+
+function getOrCreateSessionObjectUrl(videoId: string, blob: Blob): string {
+  const existing = sessionObjectUrlCache.get(videoId);
+  if (existing) {
+    // Refresh LRU order
+    sessionObjectUrlCache.delete(videoId);
+    sessionObjectUrlCache.set(videoId, existing);
+    return existing;
+  }
+  const created = URL.createObjectURL(blob);
+  sessionObjectUrlCache.set(videoId, created);
+  return created;
 }
 
 // 680 KB raw binary -> ~929 KB base64 string, safely below Firestore's 1 MiB document limit
@@ -269,7 +303,7 @@ export async function loadVideoUrlFromFirebase(video: VideoItem): Promise<string
 
   const cachedBlob = sessionBlobCache.get(video.id);
   if (cachedBlob) {
-    return URL.createObjectURL(cachedBlob);
+    return getOrCreateSessionObjectUrl(video.id, cachedBlob);
   }
 
   let chunks: Array<{ index: number; data: string }> | null = null;
@@ -297,7 +331,7 @@ export async function loadVideoUrlFromFirebase(video: VideoItem): Promise<string
   });
   const blob = new Blob(binaryParts, { type: video.mimeType || 'video/mp4' });
   setSessionBlob(video.id, blob);
-  return URL.createObjectURL(blob);
+  return getOrCreateSessionObjectUrl(video.id, blob);
 }
 
 /**
@@ -332,6 +366,11 @@ async function deleteVideoChunksFromFirebase(videoId: string): Promise<void> {
 
 export async function deleteVideoRecord(video: VideoItem): Promise<void> {
   sessionBlobCache.delete(video.id);
+  const oldUrl = sessionObjectUrlCache.get(video.id);
+  if (oldUrl) {
+    sessionObjectUrlCache.delete(video.id);
+    URL.revokeObjectURL(oldUrl);
+  }
   await deleteDoc(doc(db, COLLECTIONS.VIDEOS, video.id));
   await deleteVideoChunksFromFirebase(video.id);
 }
@@ -489,6 +528,45 @@ export async function toggleVideoDislike(videoId: string, delta: number): Promis
 
 export async function addCommentRecord(comment: CommentItem): Promise<void> {
   await setDoc(doc(db, COLLECTIONS.COMMENTS, comment.id), stripUndefined(comment));
+}
+
+export async function createNotificationRecord(item: NotificationItem): Promise<void> {
+  try {
+    await setDoc(doc(db, COLLECTIONS.NOTIFICATIONS, item.id), stripUndefined(item));
+  } catch {
+    // Non-blocking: notification failure should not disrupt core action
+  }
+}
+
+export function subscribeToNotifications(
+  myChannelId: string,
+  onData: (notifications: NotificationItem[]) => void
+): () => void {
+  const q = query(
+    collection(db, COLLECTIONS.NOTIFICATIONS),
+    orderBy('createdAtMs', 'desc'),
+    limit(80)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: NotificationItem[] = snapshot.docs
+        .map((d) => ({
+          ...(d.data() as NotificationItem),
+          id: d.id,
+        }))
+        .filter(
+          (n) =>
+            n.actorChannelId !== myChannelId &&
+            (n.recipientChannelId === myChannelId || n.type === 'upload')
+        )
+        .slice(0, 40);
+      onData(items);
+    },
+    () => {
+      onData([]);
+    }
+  );
 }
 
 export function readSetFromStorage(key: string): string[] {

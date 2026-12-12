@@ -3,12 +3,38 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { resolveVastForSpot, type ResolvedVastAd } from './vastResolver';
+import {
+  resolveVastFromProvider,
+  type AdProvider,
+  type ResolvedVastAd,
+} from './vastResolver';
 
-export type { ResolvedVastAd };
+export type { AdProvider, ResolvedVastAd };
+
+const TURN_STORAGE_KEY = 'sextub_vast_turn_v1';
+let memoryTurn = 0;
+
+export function claimNextAdProvider(): AdProvider {
+  let turn = memoryTurn;
+  try {
+    const raw = window.sessionStorage.getItem(TURN_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        turn = parsed;
+      }
+    }
+    window.sessionStorage.setItem(TURN_STORAGE_KEY, String(turn + 1));
+  } catch {
+    // ignore storage restrictions
+  }
+  memoryTurn = turn + 1;
+  return turn % 2 === 0 ? 'hilltopads' : 'onclicka';
+}
 
 async function fetchVastViaApi(
   spotId: string,
+  provider: AdProvider,
   signal?: AbortSignal
 ): Promise<ResolvedVastAd | null> {
   if (signal?.aborted) return null;
@@ -16,13 +42,16 @@ async function fetchVastViaApi(
   const controller = new AbortController();
   const onOuterAbort = () => controller.abort();
   signal?.addEventListener('abort', onOuterAbort, { once: true });
-  const timer = window.setTimeout(() => controller.abort(), 5000);
+  const timer = window.setTimeout(() => controller.abort(), 7000);
 
   try {
-    const res = await fetch(`/api/vast?spot=${spotId}&_t=${Date.now()}`, {
-      signal: controller.signal,
-      cache: 'no-store',
-    });
+    const res = await fetch(
+      `/api/vast?spot=${spotId}&provider=${provider}&_t=${Date.now()}`,
+      {
+        signal: controller.signal,
+        cache: 'no-store',
+      }
+    );
     window.clearTimeout(timer);
     signal?.removeEventListener('abort', onOuterAbort);
 
@@ -43,7 +72,10 @@ async function fetchVastViaApi(
 export async function fetchVastAd(
   placement: 'preroll' | 'midroll' | 'postroll',
   signal?: AbortSignal,
-  preferApi = false
+  options: {
+    preferredProvider?: AdProvider;
+    preferApi?: boolean;
+  } = {}
 ): Promise<ResolvedVastAd | null> {
   const spotId =
     placement === 'preroll'
@@ -52,27 +84,47 @@ export async function fetchVastAd(
         ? '6156750'
         : '6156749';
 
-  if (preferApi) {
-    const apiAd = await fetchVastViaApi(spotId, signal);
+  const primary: AdProvider = options.preferredProvider || 'hilltopads';
+  const secondary: AdProvider = primary === 'hilltopads' ? 'onclicka' : 'hilltopads';
+  const preferApi = Boolean(options.preferApi);
+
+  // OnClickA's second hop (s.magsrv.com) blocks browser CORS, so route OnClickA through /api/vast first.
+  if (preferApi || primary === 'onclicka') {
+    const apiAd = await fetchVastViaApi(spotId, primary, signal);
     if (apiAd?.mediaUrl) return apiAd;
     if (signal?.aborted) return null;
+
+    const directHilltop = await resolveVastFromProvider('hilltopads', spotId, {
+      signal,
+      browserMode: true,
+      hopTimeoutMs: 3500,
+    });
+    if (directHilltop?.mediaUrl) return directHilltop;
+    return null;
   }
 
-  // Resolve directly from visitor's browser (works on every static host,
-  // Vercel, Netlify, Cloudflare, GitHub Pages, and preserves visitor IP/UA).
-  const directAd = await resolveVastForSpot(spotId, {
+  // HilltopAds has full browser CORS, so resolve directly first for lowest latency
+  const directPrimary = await resolveVastFromProvider('hilltopads', spotId, {
     signal,
     browserMode: true,
-    hopTimeoutMs: 3200,
+    hopTimeoutMs: 3500,
   });
-  if (directAd?.mediaUrl) {
-    return directAd;
+  if (directPrimary?.mediaUrl) {
+    return directPrimary;
   }
+  if (signal?.aborted) return null;
 
-  if (signal?.aborted || preferApi) return null;
+  // Failover to /api/vast (tries OnClickA + HilltopAds server-side without CORS limits)
+  const apiFallback = await fetchVastViaApi(spotId, secondary, signal);
+  if (apiFallback?.mediaUrl) return apiFallback;
+  if (signal?.aborted) return null;
 
-  // Fallback to /api/vast (Express, Vercel, or Netlify Functions)
-  return fetchVastViaApi(spotId, signal);
+  // Final browser fallback on secondary provider in case backend isn't mounted
+  return resolveVastFromProvider(secondary, spotId, {
+    signal,
+    browserMode: true,
+    hopTimeoutMs: 3000,
+  });
 }
 
 export function fireVastBeacons(urls: string[] | undefined): void {

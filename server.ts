@@ -14,13 +14,17 @@ async function startServer() {
   app.get('/api/vast', async (req, res) => {
     try {
       const rawSpot = String(req.query.spot || '6156748');
+      const provider = req.query.provider === 'onclicka' ? 'onclicka' : 'hilltopads';
       const ua = String(req.headers['user-agent'] || '');
+      const referer = String(req.headers['referer'] || req.headers['origin'] || '');
       const ip = String(req.ip || '');
 
       const resolved = await resolveVastForSpot(rawSpot, {
         userAgent: ua,
         clientIp: ip,
-        hopTimeoutMs: 4500,
+        referer,
+        hopTimeoutMs: 3500,
+        provider,
       });
 
       if (!resolved) {

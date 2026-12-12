@@ -21,6 +21,8 @@ import {
   RotateCw,
   Loader2,
   AlertCircle,
+  PictureInPicture2,
+  ChevronDown,
 } from 'lucide-react';
 import {
   formatDuration,
@@ -32,14 +34,19 @@ import {
 interface YouTubePlayerProps {
   src: string;
   poster: string;
+  title?: string;
   initialWidth?: number;
   initialHeight?: number;
   initialSeekSeconds?: number;
+  initialAutoPlay?: boolean;
   pausedByAd?: boolean;
   midrollAtSeconds?: number | null;
   midrollDone?: boolean;
   onMetadataDuration?: (durationSeconds: number) => void;
   onTimeProgress?: (currentTime: number, durationSeconds: number) => void;
+  onPlayStateChange?: (playing: boolean) => void;
+  onFullscreenChange?: (fullscreen: boolean) => void;
+  onMinimize?: () => void;
   onRetrySource?: () => void;
   onEnded: () => void;
 }
@@ -51,14 +58,19 @@ const PLAYBACK_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 export function YouTubePlayer({
   src,
   poster,
+  title,
   initialWidth,
   initialHeight,
   initialSeekSeconds = 0,
+  initialAutoPlay = true,
   pausedByAd = false,
   midrollAtSeconds = null,
   midrollDone = false,
   onMetadataDuration,
   onTimeProgress,
+  onPlayStateChange,
+  onFullscreenChange,
+  onMinimize,
   onRetrySource,
   onEnded,
 }: YouTubePlayerProps) {
@@ -88,7 +100,10 @@ export function YouTubePlayer({
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [nativeFullscreen, setNativeFullscreen] = useState(false);
+  const [pseudoFullscreen, setPseudoFullscreen] = useState(false);
+  const isFullscreen = nativeFullscreen || pseudoFullscreen;
+  const allowAutoPlayRef = useRef(initialAutoPlay);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('none');
   const [buffering, setBuffering] = useState(true);
@@ -137,11 +152,48 @@ export function YouTubePlayer({
   }, [settingsTab]);
 
   useEffect(() => {
+    const unlockOrientation = () => {
+      try {
+        const orientation = screen.orientation as { unlock?: () => void } | undefined;
+        orientation?.unlock?.();
+      } catch {
+        // ignore unsupported unlock
+      }
+    };
     const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const active = Boolean(document.fullscreenElement);
+      setNativeFullscreen(active);
+      if (!active) {
+        unlockOrientation();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && pseudoFullscreen) {
+        setPseudoFullscreen(false);
+        unlockOrientation();
+      }
     };
     document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [pseudoFullscreen]);
+
+  useEffect(() => {
+    onFullscreenChange?.(isFullscreen);
+  }, [isFullscreen, onFullscreenChange]);
+
+  useEffect(() => {
+    return () => {
+      try {
+        const orientation = screen.orientation as { unlock?: () => void } | undefined;
+        orientation?.unlock?.();
+      } catch {
+        // ignore
+      }
+    };
   }, []);
 
   const attemptSafePlay = async () => {
@@ -282,8 +334,10 @@ export function YouTubePlayer({
     const vid = videoRef.current;
     if (!vid) return;
     if (vid.paused) {
+      allowAutoPlayRef.current = true;
       attemptSafePlay();
     } else {
+      allowAutoPlayRef.current = false;
       vid.pause();
     }
     scheduleHideControls();
@@ -321,19 +375,52 @@ export function YouTubePlayer({
     scheduleHideControls();
   };
 
-  const toggleFullscreen = () => {
+  const toggleFullscreen = async () => {
     const el = containerRef.current;
-    const vid = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+    const orientationApi = screen.orientation as
+      | { lock?: (orientation: string) => Promise<void>; unlock?: () => void }
+      | undefined;
+
     if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
+      await document.exitFullscreen().catch(() => {});
+      setPseudoFullscreen(false);
+      try {
+        orientationApi?.unlock?.();
+      } catch {
+        // ignore
+      }
       return;
     }
+
+    if (pseudoFullscreen) {
+      setPseudoFullscreen(false);
+      try {
+        orientationApi?.unlock?.();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    const isLandscapeVideo = nativeDims.w >= nativeDims.h;
+    let enteredNative = false;
     if (el?.requestFullscreen) {
-      el.requestFullscreen().catch(() => {
-        vid?.webkitEnterFullscreen?.();
-      });
-    } else {
-      vid?.webkitEnterFullscreen?.();
+      try {
+        await el.requestFullscreen();
+        enteredNative = true;
+      } catch {
+        enteredNative = false;
+      }
+    }
+    if (!enteredNative) {
+      setPseudoFullscreen(true);
+    }
+
+    // Match YouTube mobile fullscreen orientation: lock landscape for 16:9 videos, portrait for 9:16 videos
+    try {
+      await orientationApi?.lock?.(isLandscapeVideo ? 'landscape' : 'portrait');
+    } catch {
+      // Desktop / unsupported browsers ignore orientation lock safely
     }
   };
 
@@ -428,7 +515,11 @@ export function YouTubePlayer({
       onMouseLeave={() => {
         if (playing && settingsTab === 'none') setControlsVisible(false);
       }}
-      className="relative w-full h-full bg-black select-none group overflow-hidden focus:outline-none"
+      className={
+        pseudoFullscreen
+          ? 'fixed inset-0 z-[70] w-screen h-[100dvh] bg-black select-none group overflow-hidden focus:outline-none'
+          : 'relative w-full h-full bg-black select-none group overflow-hidden focus:outline-none'
+      }
     >
       <video
         ref={videoRef}
@@ -436,7 +527,7 @@ export function YouTubePlayer({
         src={src}
         poster={poster}
         preload="auto"
-        autoPlay={!pausedByAd}
+        autoPlay={!pausedByAd && initialAutoPlay}
         playsInline
         muted={muted}
         onClick={handleSurfaceTap}
@@ -480,7 +571,13 @@ export function YouTubePlayer({
             hasDecodedFrameRef.current = true;
             if (stallWatchdogRef.current) window.clearTimeout(stallWatchdogRef.current);
           }
-          if (vid && vid.paused && !pausedByAd && !playbackError) {
+          if (vid && vid.paused && !pausedByAd && !playbackError && allowAutoPlayRef.current) {
+            attemptSafePlay();
+          }
+        }}
+        onSeeked={() => {
+          const vid = videoRef.current;
+          if (vid && vid.paused && !pausedByAd && !playbackError && allowAutoPlayRef.current) {
             attemptSafePlay();
           }
         }}
@@ -517,6 +614,7 @@ export function YouTubePlayer({
         }}
         onPlaying={() => {
           setPlaying(true);
+          onPlayStateChange?.(true);
           setBuffering(false);
           setPlaybackError(null);
           autoRetryCountRef.current = 0;
@@ -525,10 +623,12 @@ export function YouTubePlayer({
         }}
         onPlay={() => {
           setPlaying(true);
+          onPlayStateChange?.(true);
           scheduleHideControls();
         }}
         onPause={() => {
           setPlaying(false);
+          onPlayStateChange?.(false);
           setControlsVisible(true);
           const vid = videoRef.current;
           if (vid && !pausedByAd && Number.isFinite(vid.duration) && vid.duration > 0) {
@@ -539,7 +639,7 @@ export function YouTubePlayer({
           triggerAutoFallback('Video failed to play. Please try again.');
         }}
         onEnded={onEnded}
-        className={`w-full h-full object-contain bg-black cursor-pointer ${
+        className={`absolute inset-0 w-full h-full object-contain bg-black cursor-pointer ${
           isDownscaling && canvasReady ? 'opacity-0' : 'opacity-100'
         }`}
       />
@@ -553,6 +653,26 @@ export function YouTubePlayer({
             canvasReady ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
           }`}
         />
+      )}
+
+      {/* YouTube Fullscreen Top Title Bar */}
+      {isFullscreen && !pausedByAd && (controlsVisible || !playing) && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/80 via-black/40 to-transparent px-4 pt-3 pb-6 flex items-center gap-3 text-white"
+        >
+          <button
+            type="button"
+            onClick={toggleFullscreen}
+            aria-label="Exit fullscreen"
+            className="w-9 h-9 rounded-full bg-black/40 hover:bg-black/65 flex items-center justify-center cursor-pointer shrink-0"
+          >
+            <ChevronDown className="w-5 h-5" />
+          </button>
+          {title && (
+            <h2 className="text-sm sm:text-base font-semibold truncate">{title}</h2>
+          )}
+        </div>
       )}
 
       {/* Buffering Spinner */}
@@ -880,6 +1000,19 @@ export function YouTubePlayer({
                 }`}
               />
             </button>
+
+            {/* Miniplayer */}
+            {onMinimize && (
+              <button
+                type="button"
+                onClick={onMinimize}
+                aria-label="Minimize to miniplayer"
+                title="Miniplayer"
+                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/15 cursor-pointer"
+              >
+                <PictureInPicture2 className="w-4 h-4" />
+              </button>
+            )}
 
             {/* Fullscreen */}
             <button

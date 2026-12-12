@@ -12,6 +12,7 @@ import {
   generateAvatarDataUrl,
 } from '../utils/media';
 import { VideoCard } from './VideoCard';
+import { BannerAdSlot } from './BannerAdSlot';
 
 interface ChannelViewProps {
   channel: ChannelProfile;
@@ -131,6 +132,9 @@ export function ChannelView({
         </div>
       </div>
 
+      {/* Non-intrusive Banner Ad on Channel view */}
+      <BannerAdSlot className="mb-5" />
+
       {/* Continue Watching Shelf right in Profile */}
       {continueWatchingItems.length > 0 && (
         <section className="mb-6 pt-4 border-t border-black/10 dark:border-white/10">
@@ -170,7 +174,11 @@ export function ChannelView({
                         loading="lazy"
                         decoding="async"
                         referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
+                        className={`w-full h-full ${
+                          !video.isShort && video.width && video.height && video.height > video.width
+                            ? 'object-contain bg-black'
+                            : 'object-cover'
+                        }`}
                       />
                     ) : (
                       <div className="w-full h-full flex items-center justify-center text-[#606060] dark:text-[#aaaaaa]">

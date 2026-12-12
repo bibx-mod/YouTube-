@@ -30,6 +30,8 @@ export const VideoCard = React.memo(function VideoCard({
   compact = false,
 }: VideoCardProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const isPortraitLong =
+    !video.isShort && Boolean(video.width && video.height && video.height > video.width);
   const resumePct =
     watchProgress && watchProgress.duration > 0 && watchProgress.currentTime >= 2
       ? Math.min(100, Math.max(4, (watchProgress.currentTime / watchProgress.duration) * 100))
@@ -49,7 +51,7 @@ export const VideoCard = React.memo(function VideoCard({
               loading="lazy"
               decoding="async"
               referrerPolicy="no-referrer"
-              className="w-full h-full object-cover"
+              className={`absolute inset-0 w-full h-full ${isPortraitLong ? 'object-contain bg-black' : 'object-cover'}`}
             />
           ) : (
             <div className="w-full h-full flex items-center justify-center text-[#606060] dark:text-[#aaaaaa]">
@@ -95,7 +97,7 @@ export const VideoCard = React.memo(function VideoCard({
             loading="lazy"
             decoding="async"
             referrerPolicy="no-referrer"
-            className="w-full h-full object-cover"
+            className={`absolute inset-0 w-full h-full ${isPortraitLong ? 'object-contain bg-black' : 'object-cover'}`}
           />
         ) : (
           <div className="w-full h-full flex items-center justify-center text-[#606060] dark:text-[#aaaaaa]">

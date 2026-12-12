@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import {
   AlertCircle,
   ExternalLink,
@@ -14,7 +14,13 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { fetchVastAd, fireVastBeacons, type ResolvedVastAd } from '../utils/vast';
+import {
+  claimNextAdProvider,
+  fetchVastAd,
+  fireVastBeacons,
+  type AdProvider,
+  type ResolvedVastAd,
+} from '../utils/vast';
 
 interface VastAdOverlayProps {
   placement: 'preroll' | 'midroll' | 'postroll';
@@ -32,6 +38,7 @@ export function VastAdOverlay({
   onComplete,
 }: VastAdOverlayProps) {
   const [ad, setAd] = useState<ResolvedVastAd | null>(null);
+  const [mediaIndex, setMediaIndex] = useState(0);
   const [loading, setLoading] = useState(true);
   const [adError, setAdError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -44,9 +51,23 @@ export function VastAdOverlay({
   const videoRef = useRef<HTMLVideoElement>(null);
   const completedRef = useRef(false);
   const autoRetryCountRef = useRef(0);
+  const turnProviderRef = useRef<AdProvider>(claimNextAdProvider());
   const hasDecodedFrameRef = useRef(false);
   const mediaWatchdogRef = useRef<number | null>(null);
   const firedEventsRef = useRef<Set<string>>(new Set());
+  const playPendingRef = useRef(false);
+
+  const mediaCandidates = useMemo(() => {
+    if (!ad) return [];
+    return [ad.mediaUrl, ...(ad.alternateMediaUrls || [])].filter(Boolean);
+  }, [ad]);
+
+  const activeMediaUrl = mediaCandidates[mediaIndex] || ad?.mediaUrl || '';
+
+  useEffect(() => {
+    turnProviderRef.current = claimNextAdProvider();
+    autoRetryCountRef.current = 0;
+  }, [placement]);
 
   const clearMediaWatchdog = useCallback(() => {
     if (mediaWatchdogRef.current !== null) {
@@ -65,17 +86,31 @@ export function VastAdOverlay({
   const triggerFallbackOrError = useCallback(() => {
     if (completedRef.current) return;
     clearMediaWatchdog();
-    if (autoRetryCountRef.current < 2) {
+    if (autoRetryCountRef.current < 4) {
       autoRetryCountRef.current += 1;
       setAd(null);
+      setMediaIndex(0);
       setLoading(true);
       setAttempt((n) => n + 1);
     } else {
       setLoading(false);
       setAd(null);
-      setAdError('Server is busy. Please try again later.');
+      setAdError('Ad failed to load. Please tap Try again.');
     }
   }, [clearMediaWatchdog]);
+
+  const handleMediaFailure = useCallback(() => {
+    if (completedRef.current) return;
+    clearMediaWatchdog();
+    if (mediaIndex + 1 < mediaCandidates.length) {
+      hasDecodedFrameRef.current = false;
+      setBuffering(true);
+      setPaused(false);
+      setMediaIndex((idx) => idx + 1);
+      return;
+    }
+    triggerFallbackOrError();
+  }, [clearMediaWatchdog, mediaIndex, mediaCandidates.length, triggerFallbackOrError]);
 
   useEffect(() => {
     completedRef.current = false;
@@ -83,6 +118,7 @@ export function VastAdOverlay({
     firedEventsRef.current = new Set();
     clearMediaWatchdog();
     setAd(null);
+    setMediaIndex(0);
     setAdError(null);
     setLoading(true);
     setPaused(false);
@@ -99,10 +135,16 @@ export function VastAdOverlay({
       }
     }, 12000);
 
-    // On odd retries, prefer /api/vast server creative in case browser-direct returned an unplayable stream
-    const preferApi = attempt % 2 === 1;
+    const baseProvider = turnProviderRef.current;
+    const otherProvider: AdProvider =
+      baseProvider === 'hilltopads' ? 'onclicka' : 'hilltopads';
+    const preferredProvider = attempt % 2 === 0 ? baseProvider : otherProvider;
+    const preferApi = attempt >= 2 || preferredProvider === 'onclicka';
 
-    fetchVastAd(placement, controller.signal, preferApi).then((resolved) => {
+    fetchVastAd(placement, controller.signal, {
+      preferredProvider,
+      preferApi,
+    }).then((resolved) => {
       if (!active || completedRef.current) return;
       window.clearTimeout(loadTimeout);
       if (!resolved || !resolved.mediaUrl) {
@@ -110,6 +152,7 @@ export function VastAdOverlay({
         return;
       }
       setAd(resolved);
+      setMediaIndex(0);
       setDuration(resolved.durationSeconds || 15);
       setLoading(false);
       fireVastBeacons(resolved.impressions);
@@ -125,12 +168,14 @@ export function VastAdOverlay({
 
   const attemptVideoPlayback = useCallback(async () => {
     const el = videoRef.current;
-    if (!el || completedRef.current) return;
+    if (!el || completedRef.current || playPendingRef.current) return;
+    playPendingRef.current = true;
     try {
       await el.play();
       setPaused(false);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
+        playPendingRef.current = false;
         return;
       }
       el.muted = true;
@@ -140,16 +185,19 @@ export function VastAdOverlay({
         setPaused(false);
       } catch (mutedErr) {
         if (mutedErr instanceof DOMException && mutedErr.name === 'AbortError') {
+          playPendingRef.current = false;
           return;
         }
         setPaused(true);
       }
+    } finally {
+      playPendingRef.current = false;
     }
   }, []);
 
-  // Attempt playback when ad video mounts and guard against black/stalled media streams.
+  // Attempt playback when activeMediaUrl changes and guard against black/stalled streams
   useEffect(() => {
-    if (!ad || !videoRef.current) return;
+    if (!activeMediaUrl || !videoRef.current) return;
     hasDecodedFrameRef.current = false;
     setBuffering(true);
     attemptVideoPlayback();
@@ -158,16 +206,21 @@ export function VastAdOverlay({
     mediaWatchdogRef.current = window.setTimeout(() => {
       const el = videoRef.current;
       if (completedRef.current || !el) return;
-      // If video never decoded a visible frame within 7s, automatically fall back to another ad source
-      if (!hasDecodedFrameRef.current && (el.videoWidth === 0 || el.readyState < 2)) {
-        triggerFallbackOrError();
+      // Don't discard a valid ad that is merely paused awaiting user tap
+      if (el.paused && el.readyState >= 1) {
+        setBuffering(false);
+        setPaused(true);
+        return;
       }
-    }, 7000);
+      if (!hasDecodedFrameRef.current && (el.videoWidth === 0 || el.readyState < 2)) {
+        handleMediaFailure();
+      }
+    }, 6500);
 
     return () => {
       clearMediaWatchdog();
     };
-  }, [ad, attemptVideoPlayback, clearMediaWatchdog, triggerFallbackOrError]);
+  }, [activeMediaUrl, attemptVideoPlayback, clearMediaWatchdog, handleMediaFailure]);
 
   const fireOnce = (eventKey: string) => {
     if (!ad || firedEventsRef.current.has(eventKey)) return;
@@ -186,9 +239,8 @@ export function VastAdOverlay({
       clearMediaWatchdog();
     }
 
-    // Detect broken/audio-only/undecodable streams (advancing timer with 0x0 video dimensions)
-    if (cur >= 1.5 && (el.videoWidth === 0 || el.videoHeight === 0)) {
-      triggerFallbackOrError();
+    if (cur >= 1.8 && (el.videoWidth === 0 || el.videoHeight === 0)) {
+      handleMediaFailure();
       return;
     }
 
@@ -254,16 +306,19 @@ export function VastAdOverlay({
             <span>Try again</span>
           </button>
         </div>
-      ) : ad ? (
+      ) : ad && activeMediaUrl ? (
         <>
           <video
+            key={activeMediaUrl}
             ref={videoRef}
-            src={ad.mediaUrl}
+            src={activeMediaUrl}
             poster={BLACK_POSTER}
             preload="auto"
             autoPlay
             playsInline
             muted={muted}
+            // @ts-expect-error referrerPolicy is valid on HTMLMediaElement in modern browsers
+            referrerPolicy="no-referrer-when-downgrade"
             onClick={(e) => {
               e.stopPropagation();
               const el = videoRef.current;
@@ -313,9 +368,7 @@ export function VastAdOverlay({
             }}
             onTimeUpdate={handleTimeUpdate}
             onEnded={handleEnded}
-            onError={() => {
-              triggerFallbackOrError();
-            }}
+            onError={handleMediaFailure}
             className={`w-full h-full ${compact ? 'object-cover' : 'object-contain'} bg-black`}
           />
 

@@ -61,3 +61,20 @@ export interface WatchProgressItem {
   updatedAtMs: number;
 }
 
+export type NotificationType = 'like' | 'comment' | 'upload';
+
+export interface NotificationItem {
+  id: string;
+  type: NotificationType;
+  recipientChannelId: string;
+  actorChannelId: string;
+  actorName: string;
+  actorAvatar: string;
+  videoId: string;
+  videoTitle: string;
+  videoThumbnail: string;
+  commentText?: string;
+  createdAtMs: number;
+}
+
+
