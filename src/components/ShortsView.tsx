@@ -18,6 +18,8 @@ import {
   Pencil,
   Settings,
   Check,
+  Loader2,
+  RotateCw,
 } from 'lucide-react';
 import type { ChannelProfile, CommentItem, VideoItem } from '../types';
 import { useResolvedMediaUrl } from '../hooks/useResolvedMediaUrl';
@@ -83,10 +85,13 @@ function ShortItemCard({
   onEdit: () => void;
 }) {
   const [hasEntered, setHasEntered] = useState(false);
-  const { url: playableUrl } = useResolvedMediaUrl(hasEntered ? video : null);
+  const { url: playableUrl, error: sourceError, retry: retrySource } = useResolvedMediaUrl(
+    hasEntered ? video : null
+  );
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const autoRetryCountRef = useRef(0);
   const [paused, setPaused] = useState(false);
   const [isVisible, setIsVisible] = useState(false);
   const [adPhase, setAdPhase] = useState<'preroll' | 'content' | 'midroll' | 'postroll'>('preroll');
@@ -99,10 +104,53 @@ function ShortItemCard({
   });
   const [selectedQuality, setSelectedQuality] = useState<'Auto' | number>('Auto');
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [canvasReady, setCanvasReady] = useState(false);
+  const [buffering, setBuffering] = useState(false);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
   const nativeTier = getNativeQualityTier(nativeDims.w, nativeDims.h);
   const availableQualities = getAvailableQualityTiers(nativeDims.w, nativeDims.h);
   const isDownscaling = selectedQuality !== 'Auto' && selectedQuality < nativeTier;
+
+  const attemptShortPlay = async () => {
+    const el = videoRef.current;
+    if (!el || !isVisible || adPhase !== 'content') return;
+    try {
+      await el.play();
+      setPaused(false);
+      setPlaybackError(null);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      el.muted = true;
+      if (!muted) onToggleMute();
+      try {
+        await el.play();
+        setPaused(false);
+        setPlaybackError(null);
+      } catch {
+        setPaused(true);
+      }
+    }
+  };
+
+  const triggerShortFallback = () => {
+    if (autoRetryCountRef.current < 2) {
+      autoRetryCountRef.current += 1;
+      setPlaybackError(null);
+      setBuffering(true);
+      setSelectedQuality('Auto');
+      setCanvasReady(false);
+      if (autoRetryCountRef.current === 2) {
+        retrySource();
+      } else {
+        setReloadKey((k) => k + 1);
+      }
+    } else {
+      setBuffering(false);
+      setPlaybackError('Unable to play this Short.');
+    }
+  };
 
   React.useEffect(() => {
     const el = containerRef.current;
@@ -125,19 +173,22 @@ function ShortItemCard({
   }, [onRecordView]);
 
   React.useEffect(() => {
-    if (!isVisible || adPhase !== 'content') return;
+    if (!isVisible || adPhase !== 'content' || playbackError) return;
     if (videoRef.current && !paused) {
-      videoRef.current.play().catch(() => {});
+      attemptShortPlay();
     }
-  }, [isVisible, adPhase, playableUrl, paused]);
+  }, [isVisible, adPhase, playableUrl, paused, reloadKey]);
 
   React.useEffect(() => {
-    if (!isDownscaling || adPhase !== 'content') return;
+    if (!isDownscaling || adPhase !== 'content') {
+      setCanvasReady(false);
+      return;
+    }
     let rafId = 0;
     const draw = () => {
       const vid = videoRef.current;
       const cvs = canvasRef.current;
-      if (vid && cvs && vid.readyState >= 2) {
+      if (vid && cvs && vid.readyState >= 2 && vid.videoWidth > 0 && vid.videoHeight > 0) {
         const vw = vid.videoWidth || nativeDims.w;
         const vh = vid.videoHeight || nativeDims.h;
         const shortTarget = typeof selectedQuality === 'number' ? selectedQuality : nativeTier;
@@ -148,8 +199,17 @@ function ShortItemCard({
           cvs.width = tw;
           cvs.height = th;
         }
-        const ctx = cvs.getContext('2d');
-        if (ctx) ctx.drawImage(vid, 0, 0, tw, th);
+        try {
+          const ctx = cvs.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(vid, 0, 0, tw, th);
+            setCanvasReady(true);
+          }
+        } catch {
+          setSelectedQuality('Auto');
+          setCanvasReady(false);
+          return;
+        }
       }
       rafId = requestAnimationFrame(draw);
     };
@@ -162,8 +222,7 @@ function ShortItemCard({
     const el = videoRef.current;
     if (!el) return;
     if (el.paused) {
-      el.play().catch(() => {});
-      setPaused(false);
+      attemptShortPlay();
     } else {
       el.pause();
       setPaused(true);
@@ -212,9 +271,11 @@ function ShortItemCard({
         {(adPhase === 'content' || adPhase === 'midroll') && playableUrl ? (
           <>
             <video
+              key={`${playableUrl}-${reloadKey}`}
               ref={videoRef}
               src={playableUrl}
               poster={video.thumbnailUrl}
+              preload="auto"
               loop={postrollCompleted}
               playsInline
               autoPlay={isVisible && adPhase === 'content'}
@@ -229,9 +290,28 @@ function ShortItemCard({
                   midrollAtRef.current = computeMidrollSecond(vid.duration);
                 }
               }}
+              onCanPlay={() => {
+                setBuffering(false);
+                if (isVisible && adPhase === 'content' && !paused && videoRef.current?.paused) {
+                  attemptShortPlay();
+                }
+              }}
+              onPlaying={() => {
+                setBuffering(false);
+                setPaused(false);
+                setPlaybackError(null);
+                autoRetryCountRef.current = 0;
+              }}
+              onWaiting={() => setBuffering(true)}
+              onStalled={() => setBuffering(true)}
               onTimeUpdate={() => {
                 const vid = videoRef.current;
-                if (!vid || adPhase !== 'content' || midrollDone) return;
+                if (!vid || adPhase !== 'content') return;
+                if (vid.currentTime >= 1.8 && (vid.videoWidth === 0 || vid.videoHeight === 0)) {
+                  triggerShortFallback();
+                  return;
+                }
+                if (midrollDone) return;
                 if (midrollAtRef.current === null && Number.isFinite(vid.duration) && vid.duration > 0) {
                   midrollAtRef.current = computeMidrollSecond(vid.duration);
                 }
@@ -241,6 +321,7 @@ function ShortItemCard({
                 }
               }}
               onClick={togglePlay}
+              onError={triggerShortFallback}
               onEnded={() => {
                 if (!midrollDone) {
                   setAdPhase('midroll');
@@ -249,14 +330,16 @@ function ShortItemCard({
                 }
               }}
               className={`w-full h-full object-cover cursor-pointer ${
-                isDownscaling ? 'opacity-0' : 'opacity-100'
+                isDownscaling && canvasReady ? 'opacity-0' : 'opacity-100'
               }`}
             />
             {isDownscaling && (
               <canvas
                 ref={canvasRef}
                 onClick={togglePlay}
-                className="absolute inset-0 w-full h-full object-cover cursor-pointer"
+                className={`absolute inset-0 w-full h-full object-cover cursor-pointer ${
+                  canvasReady ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+                }`}
               />
             )}
           </>
@@ -271,8 +354,34 @@ function ShortItemCard({
         {/* Scrim */}
         <div className="absolute inset-0 bg-gradient-to-b from-black/20 via-transparent to-black/75 pointer-events-none" />
 
+        {/* Buffering indicator */}
+        {adPhase === 'content' && !paused && buffering && !playbackError && (
+          <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+            <Loader2 className="w-7 h-7 text-white/85 animate-spin" />
+          </div>
+        )}
+
+        {/* Playback or source error recovery */}
+        {adPhase === 'content' && (playbackError || sourceError) && (
+          <div className="absolute inset-0 z-20 bg-black/80 flex flex-col items-center justify-center gap-3 px-4 text-center text-white">
+            <p className="text-xs sm:text-sm font-semibold">{playbackError || sourceError}</p>
+            <button
+              type="button"
+              onClick={() => {
+                autoRetryCountRef.current = 0;
+                setPlaybackError(null);
+                retrySource();
+              }}
+              className="h-9 px-4 rounded-full bg-white text-[#0f0f0f] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
+        )}
+
         {/* Pause indicator */}
-        {paused && (
+        {paused && !playbackError && !sourceError && (
           <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
             <div className="w-14 h-14 rounded-full bg-black/55 text-white flex items-center justify-center">
               <Play className="w-7 h-7 fill-white ml-0.5" />

@@ -44,16 +44,27 @@ export function VastAdOverlay({
   const videoRef = useRef<HTMLVideoElement>(null);
   const completedRef = useRef(false);
   const autoRetryCountRef = useRef(0);
+  const hasDecodedFrameRef = useRef(false);
+  const mediaWatchdogRef = useRef<number | null>(null);
   const firedEventsRef = useRef<Set<string>>(new Set());
+
+  const clearMediaWatchdog = useCallback(() => {
+    if (mediaWatchdogRef.current !== null) {
+      window.clearTimeout(mediaWatchdogRef.current);
+      mediaWatchdogRef.current = null;
+    }
+  }, []);
 
   const finishAd = useCallback(() => {
     if (completedRef.current) return;
     completedRef.current = true;
+    clearMediaWatchdog();
     onComplete();
-  }, [onComplete]);
+  }, [clearMediaWatchdog, onComplete]);
 
   const triggerFallbackOrError = useCallback(() => {
     if (completedRef.current) return;
+    clearMediaWatchdog();
     if (autoRetryCountRef.current < 2) {
       autoRetryCountRef.current += 1;
       setAd(null);
@@ -64,11 +75,13 @@ export function VastAdOverlay({
       setAd(null);
       setAdError('Server is busy. Please try again later.');
     }
-  }, []);
+  }, [clearMediaWatchdog]);
 
   useEffect(() => {
     completedRef.current = false;
+    hasDecodedFrameRef.current = false;
     firedEventsRef.current = new Set();
+    clearMediaWatchdog();
     setAd(null);
     setAdError(null);
     setLoading(true);
@@ -82,25 +95,20 @@ export function VastAdOverlay({
     const loadTimeout = window.setTimeout(() => {
       if (active && !completedRef.current && !videoRef.current?.currentTime) {
         controller.abort();
-        setLoading(false);
-        setAd(null);
-        setAdError('Server is busy. Please try again later.');
+        triggerFallbackOrError();
       }
-    }, 15000);
+    }, 12000);
 
     // On odd retries, prefer /api/vast server creative in case browser-direct returned an unplayable stream
     const preferApi = attempt % 2 === 1;
 
     fetchVastAd(placement, controller.signal, preferApi).then((resolved) => {
       if (!active || completedRef.current) return;
+      window.clearTimeout(loadTimeout);
       if (!resolved || !resolved.mediaUrl) {
-        window.clearTimeout(loadTimeout);
-        setLoading(false);
-        setAd(null);
-        setAdError('Server is busy. Please try again later.');
+        triggerFallbackOrError();
         return;
       }
-      window.clearTimeout(loadTimeout);
       setAd(resolved);
       setDuration(resolved.durationSeconds || 15);
       setLoading(false);
@@ -111,8 +119,9 @@ export function VastAdOverlay({
       active = false;
       controller.abort();
       window.clearTimeout(loadTimeout);
+      clearMediaWatchdog();
     };
-  }, [placement, attempt]);
+  }, [placement, attempt, clearMediaWatchdog, triggerFallbackOrError]);
 
   const attemptVideoPlayback = useCallback(async () => {
     const el = videoRef.current;
@@ -120,7 +129,6 @@ export function VastAdOverlay({
     try {
       await el.play();
       setPaused(false);
-      setBuffering(false);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
@@ -130,7 +138,6 @@ export function VastAdOverlay({
       try {
         await el.play();
         setPaused(false);
-        setBuffering(false);
       } catch (mutedErr) {
         if (mutedErr instanceof DOMException && mutedErr.name === 'AbortError') {
           return;
@@ -140,12 +147,27 @@ export function VastAdOverlay({
     }
   }, []);
 
-  // Attempt playback when ad video mounts; fallback to muted autoplay if browser blocks audio.
+  // Attempt playback when ad video mounts and guard against black/stalled media streams.
   useEffect(() => {
     if (!ad || !videoRef.current) return;
+    hasDecodedFrameRef.current = false;
     setBuffering(true);
     attemptVideoPlayback();
-  }, [ad, attemptVideoPlayback]);
+
+    clearMediaWatchdog();
+    mediaWatchdogRef.current = window.setTimeout(() => {
+      const el = videoRef.current;
+      if (completedRef.current || !el) return;
+      // If video never decoded a visible frame within 7s, automatically fall back to another ad source
+      if (!hasDecodedFrameRef.current && (el.videoWidth === 0 || el.readyState < 2)) {
+        triggerFallbackOrError();
+      }
+    }, 7000);
+
+    return () => {
+      clearMediaWatchdog();
+    };
+  }, [ad, attemptVideoPlayback, clearMediaWatchdog, triggerFallbackOrError]);
 
   const fireOnce = (eventKey: string) => {
     if (!ad || firedEventsRef.current.has(eventKey)) return;
@@ -158,6 +180,11 @@ export function VastAdOverlay({
     if (!el || !ad) return;
     const cur = el.currentTime || 0;
     const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration;
+
+    if (el.videoWidth > 0 && el.videoHeight > 0) {
+      hasDecodedFrameRef.current = true;
+      clearMediaWatchdog();
+    }
 
     // Detect broken/audio-only/undecodable streams (advancing timer with 0x0 video dimensions)
     if (cur >= 1.5 && (el.videoWidth === 0 || el.videoHeight === 0)) {
@@ -247,6 +274,10 @@ export function VastAdOverlay({
             onLoadedData={() => {
               const el = videoRef.current;
               setBuffering(false);
+              if (el && el.videoWidth > 0) {
+                hasDecodedFrameRef.current = true;
+                clearMediaWatchdog();
+              }
               if (el && el.paused) {
                 attemptVideoPlayback();
               }
@@ -254,18 +285,30 @@ export function VastAdOverlay({
             onCanPlay={() => {
               const el = videoRef.current;
               setBuffering(false);
+              if (el && el.videoWidth > 0) {
+                hasDecodedFrameRef.current = true;
+                clearMediaWatchdog();
+              }
               if (el && el.paused) {
                 attemptVideoPlayback();
               }
             }}
             onPlaying={() => {
+              const el = videoRef.current;
               setPaused(false);
               setBuffering(false);
+              if (el && el.videoWidth > 0) {
+                hasDecodedFrameRef.current = true;
+                clearMediaWatchdog();
+              }
             }}
             onPause={() => {
               setPaused(true);
             }}
             onWaiting={() => {
+              setBuffering(true);
+            }}
+            onStalled={() => {
               setBuffering(true);
             }}
             onTimeUpdate={handleTimeUpdate}

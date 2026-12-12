@@ -86,7 +86,12 @@ export function WatchView({
   onSaveProgress,
   onClearProgress,
 }: WatchViewProps) {
-  const { url: playableUrl, loading: videoLoading, error: videoError } = useResolvedMediaUrl(video);
+  const {
+    url: playableUrl,
+    loading: videoLoading,
+    error: videoError,
+    retry: retryVideoSource,
+  } = useResolvedMediaUrl(video);
   const [adPhase, setAdPhase] = useState<'preroll' | 'content' | 'midroll' | 'postroll' | 'ended'>('preroll');
   const [midrollAtSeconds, setMidrollAtSeconds] = useState<number | null>(null);
   const [midrollDone, setMidrollDone] = useState(false);
@@ -218,6 +223,7 @@ export function WatchView({
                     setAdPhase('midroll');
                   }
                 }}
+                onRetrySource={retryVideoSource}
                 onEnded={() => {
                   latestPosRef.current = null;
                   onClearProgress(video.id);
@@ -229,8 +235,18 @@ export function WatchView({
                 }}
               />
             ) : (
-              <div className="w-full h-full flex items-center justify-center text-white/80 text-sm px-4 text-center">
-                {videoError || (videoLoading ? 'Loading video...' : '')}
+              <div className="w-full h-full flex flex-col items-center justify-center gap-3 text-white/85 text-sm px-4 text-center">
+                <span>{videoError || (videoLoading ? 'Loading video...' : '')}</span>
+                {videoError && (
+                  <button
+                    type="button"
+                    onClick={retryVideoSource}
+                    className="h-9 px-4 rounded-full bg-white text-[#0f0f0f] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer hover:bg-white/90"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Retry</span>
+                  </button>
+                )}
               </div>
             )}
           </div>

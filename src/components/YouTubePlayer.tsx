@@ -19,6 +19,8 @@ import {
   ChevronsRight,
   RotateCcw,
   RotateCw,
+  Loader2,
+  AlertCircle,
 } from 'lucide-react';
 import {
   formatDuration,
@@ -38,6 +40,7 @@ interface YouTubePlayerProps {
   midrollDone?: boolean;
   onMetadataDuration?: (durationSeconds: number) => void;
   onTimeProgress?: (currentTime: number, durationSeconds: number) => void;
+  onRetrySource?: () => void;
   onEnded: () => void;
 }
 
@@ -56,6 +59,7 @@ export function YouTubePlayer({
   midrollDone = false,
   onMetadataDuration,
   onTimeProgress,
+  onRetrySource,
   onEnded,
 }: YouTubePlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -67,6 +71,10 @@ export function YouTubePlayer({
   const lastTapRef = useRef<{ time: number; side: 'left' | 'right' } | null>(null);
   const singleTapTimerRef = useRef<number | null>(null);
   const seekHideTimerRef = useRef<number | null>(null);
+  const autoRetryCountRef = useRef(0);
+  const pendingResumeTimeRef = useRef<number | null>(null);
+  const hasDecodedFrameRef = useRef(false);
+  const stallWatchdogRef = useRef<number | null>(null);
 
   const [seekFeedback, setSeekFeedback] = useState<{
     side: 'left' | 'right';
@@ -74,7 +82,7 @@ export function YouTubePlayer({
     key: number;
   } | null>(null);
 
-  const [playing, setPlaying] = useState(true);
+  const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(1);
   const [currentTime, setCurrentTime] = useState(0);
@@ -83,6 +91,10 @@ export function YouTubePlayer({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('none');
+  const [buffering, setBuffering] = useState(true);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [canvasReady, setCanvasReady] = useState(false);
 
   const [nativeDims, setNativeDims] = useState<{ w: number; h: number }>({
     w: initialWidth || 1280,
@@ -120,6 +132,7 @@ export function YouTubePlayer({
       if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
       if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
       if (seekHideTimerRef.current) window.clearTimeout(seekHideTimerRef.current);
+      if (stallWatchdogRef.current) window.clearTimeout(stallWatchdogRef.current);
     };
   }, [settingsTab]);
 
@@ -131,17 +144,83 @@ export function YouTubePlayer({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Reset initial seek guard when src changes
+  const attemptSafePlay = async () => {
+    const vid = videoRef.current;
+    if (!vid || pausedByAd) return;
+    try {
+      await vid.play();
+      setPlaying(true);
+      setPlaybackError(null);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      vid.muted = true;
+      setMuted(true);
+      try {
+        await vid.play();
+        setPlaying(true);
+        setPlaybackError(null);
+      } catch (mutedErr) {
+        if (mutedErr instanceof DOMException && mutedErr.name === 'AbortError') return;
+        setPlaying(false);
+        setControlsVisible(true);
+      }
+    }
+  };
+
+  const triggerAutoFallback = (reasonMessage?: string) => {
+    const vid = videoRef.current;
+    if (vid && Number.isFinite(vid.currentTime) && vid.currentTime > 1) {
+      pendingResumeTimeRef.current = vid.currentTime;
+    }
+    if (autoRetryCountRef.current < 2) {
+      autoRetryCountRef.current += 1;
+      setPlaybackError(null);
+      setBuffering(true);
+      setSelectedQuality('Auto');
+      setCanvasReady(false);
+      if (autoRetryCountRef.current === 2 && onRetrySource) {
+        onRetrySource();
+      } else {
+        setReloadKey((k) => k + 1);
+      }
+    } else {
+      setBuffering(false);
+      setPlaying(false);
+      setControlsVisible(true);
+      setPlaybackError(reasonMessage || 'Video playback failed. Please try again.');
+    }
+  };
+
+  // Reset initial seek and error guards when src changes
   useEffect(() => {
     didInitialSeekRef.current = false;
-  }, [src]);
+    hasDecodedFrameRef.current = false;
+    setPlaybackError(null);
+    setBuffering(true);
+    setCanvasReady(false);
+
+    if (stallWatchdogRef.current) window.clearTimeout(stallWatchdogRef.current);
+    if (!pausedByAd) {
+      stallWatchdogRef.current = window.setTimeout(() => {
+        const vid = videoRef.current;
+        if (!vid || pausedByAd) return;
+        if (!hasDecodedFrameRef.current && (vid.videoWidth === 0 || vid.readyState < 2)) {
+          triggerAutoFallback('Video took too long to load. Please retry.');
+        }
+      }, 9000);
+    }
+
+    return () => {
+      if (stallWatchdogRef.current) window.clearTimeout(stallWatchdogRef.current);
+    };
+  }, [src, reloadKey]);
 
   // Sync playback speed
   useEffect(() => {
     if (videoRef.current) {
       videoRef.current.playbackRate = playbackSpeed;
     }
-  }, [playbackSpeed, src]);
+  }, [playbackSpeed, src, reloadKey]);
 
   // Pause immediately when mid-roll ad interrupts, and resume cleanly when ad finishes
   useEffect(() => {
@@ -153,19 +232,22 @@ export function YouTubePlayer({
       setSettingsTab('none');
     } else if (wasPausedByAdRef.current) {
       wasPausedByAdRef.current = false;
-      vid.play().catch(() => {});
+      attemptSafePlay();
     }
   }, [pausedByAd]);
 
   // Real resolution scaling via synced canvas when user picks a lower quality tier (e.g., 480p / 360p / 240p)
   useEffect(() => {
-    if (!isDownscaling) return;
+    if (!isDownscaling) {
+      setCanvasReady(false);
+      return;
+    }
     let rafId = 0;
 
     const drawFrame = () => {
       const vid = videoRef.current;
       const cvs = canvasRef.current;
-      if (vid && cvs && vid.readyState >= 2) {
+      if (vid && cvs && vid.readyState >= 2 && vid.videoWidth > 0 && vid.videoHeight > 0) {
         const vw = vid.videoWidth || nativeDims.w;
         const vh = vid.videoHeight || nativeDims.h;
         const shortTarget = typeof selectedQuality === 'number' ? selectedQuality : nativeTier;
@@ -176,9 +258,17 @@ export function YouTubePlayer({
           cvs.width = tw;
           cvs.height = th;
         }
-        const ctx = cvs.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(vid, 0, 0, tw, th);
+        try {
+          const ctx = cvs.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(vid, 0, 0, tw, th);
+            setCanvasReady(true);
+          }
+        } catch {
+          // Cross-origin canvas restriction fallback: switch back to Auto so video stays visible
+          setSelectedQuality('Auto');
+          setCanvasReady(false);
+          return;
         }
       }
       rafId = requestAnimationFrame(drawFrame);
@@ -192,7 +282,7 @@ export function YouTubePlayer({
     const vid = videoRef.current;
     if (!vid) return;
     if (vid.paused) {
-      vid.play().catch(() => {});
+      attemptSafePlay();
     } else {
       vid.pause();
     }
@@ -342,36 +432,68 @@ export function YouTubePlayer({
     >
       <video
         ref={videoRef}
-        key={src}
+        key={`${src}-${reloadKey}`}
         src={src}
         poster={poster}
-        autoPlay
+        preload="auto"
+        autoPlay={!pausedByAd}
         playsInline
+        muted={muted}
         onClick={handleSurfaceTap}
         onLoadedMetadata={() => {
           const vid = videoRef.current;
           if (!vid) return;
           if (vid.videoWidth && vid.videoHeight) {
             setNativeDims({ w: vid.videoWidth, h: vid.videoHeight });
+            hasDecodedFrameRef.current = true;
+            if (stallWatchdogRef.current) window.clearTimeout(stallWatchdogRef.current);
           }
           if (Number.isFinite(vid.duration) && vid.duration > 0) {
             setDuration(vid.duration);
+            const targetSeek = pendingResumeTimeRef.current ?? initialSeekSeconds;
             if (
-              initialSeekSeconds > 1 &&
-              !didInitialSeekRef.current &&
-              initialSeekSeconds < vid.duration - 2
+              targetSeek > 1 &&
+              (!didInitialSeekRef.current || pendingResumeTimeRef.current !== null) &&
+              targetSeek < vid.duration - 2
             ) {
               didInitialSeekRef.current = true;
-              vid.currentTime = initialSeekSeconds;
-              setCurrentTime(initialSeekSeconds);
+              pendingResumeTimeRef.current = null;
+              vid.currentTime = targetSeek;
+              setCurrentTime(targetSeek);
             }
             onMetadataDuration?.(vid.duration);
           }
           vid.playbackRate = playbackSpeed;
         }}
+        onLoadedData={() => {
+          const vid = videoRef.current;
+          setBuffering(false);
+          if (vid && vid.videoWidth > 0) {
+            hasDecodedFrameRef.current = true;
+            if (stallWatchdogRef.current) window.clearTimeout(stallWatchdogRef.current);
+          }
+        }}
+        onCanPlay={() => {
+          const vid = videoRef.current;
+          setBuffering(false);
+          if (vid && vid.videoWidth > 0) {
+            hasDecodedFrameRef.current = true;
+            if (stallWatchdogRef.current) window.clearTimeout(stallWatchdogRef.current);
+          }
+          if (vid && vid.paused && !pausedByAd && !playbackError) {
+            attemptSafePlay();
+          }
+        }}
         onTimeUpdate={() => {
           const vid = videoRef.current;
           if (!vid || pausedByAd) return;
+          if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+            hasDecodedFrameRef.current = true;
+            if (stallWatchdogRef.current) window.clearTimeout(stallWatchdogRef.current);
+          } else if (vid.currentTime >= 1.8) {
+            triggerAutoFallback('Unable to decode video stream.');
+            return;
+          }
           setCurrentTime(vid.currentTime);
           if (vid.buffered.length > 0) {
             setBufferedEnd(vid.buffered.end(vid.buffered.length - 1));
@@ -387,6 +509,20 @@ export function YouTubePlayer({
             setBufferedEnd(vid.buffered.end(vid.buffered.length - 1));
           }
         }}
+        onWaiting={() => {
+          setBuffering(true);
+        }}
+        onStalled={() => {
+          setBuffering(true);
+        }}
+        onPlaying={() => {
+          setPlaying(true);
+          setBuffering(false);
+          setPlaybackError(null);
+          autoRetryCountRef.current = 0;
+          hasDecodedFrameRef.current = true;
+          if (stallWatchdogRef.current) window.clearTimeout(stallWatchdogRef.current);
+        }}
         onPlay={() => {
           setPlaying(true);
           scheduleHideControls();
@@ -399,19 +535,57 @@ export function YouTubePlayer({
             onTimeProgress?.(vid.currentTime, vid.duration);
           }
         }}
+        onError={() => {
+          triggerAutoFallback('Video failed to play. Please try again.');
+        }}
         onEnded={onEnded}
         className={`w-full h-full object-contain bg-black cursor-pointer ${
-          isDownscaling ? 'opacity-0' : 'opacity-100'
+          isDownscaling && canvasReady ? 'opacity-0' : 'opacity-100'
         }`}
       />
 
-      {/* Downscaled Quality Canvas (active when user selects 480p / 360p / 240p below native) */}
+      {/* Downscaled Quality Canvas (only visible once a real frame is drawn) */}
       {isDownscaling && (
         <canvas
           ref={canvasRef}
           onClick={handleSurfaceTap}
-          className="absolute inset-0 w-full h-full object-contain pointer-events-auto cursor-pointer"
+          className={`absolute inset-0 w-full h-full object-contain cursor-pointer ${
+            canvasReady ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+          }`}
         />
+      )}
+
+      {/* Buffering Spinner */}
+      {!pausedByAd && !playbackError && buffering && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+          <Loader2 className="w-8 h-8 text-white/85 animate-spin" />
+        </div>
+      )}
+
+      {/* Playback Error + Retry Overlay */}
+      {!pausedByAd && playbackError && (
+        <div className="absolute inset-0 z-30 bg-black/90 flex flex-col items-center justify-center gap-3 text-white px-6 text-center">
+          <AlertCircle className="w-9 h-9 text-white/80" />
+          <p className="text-sm sm:text-base font-semibold">{playbackError}</p>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              autoRetryCountRef.current = 0;
+              setPlaybackError(null);
+              setBuffering(true);
+              if (onRetrySource) {
+                onRetrySource();
+              } else {
+                setReloadKey((k) => k + 1);
+              }
+            }}
+            className="h-9 px-5 rounded-full bg-white text-[#0f0f0f] text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer hover:bg-white/90"
+          >
+            <RotateCw className="w-4 h-4" />
+            <span>Retry video</span>
+          </button>
+        </div>
       )}
 
       {/* YouTube Double-Tap ±10s Seek Ripple Overlay */}
